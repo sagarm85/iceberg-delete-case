@@ -23,14 +23,33 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.time.OffsetDateTime;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileMetadata;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.connect.IcebergSinkConfig;
 import org.apache.iceberg.connect.events.DataComplete;
+import org.apache.iceberg.connect.events.DataWritten;
 import org.apache.iceberg.connect.events.Event;
 import org.apache.iceberg.connect.events.Payload;
+import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.connect.events.TopicPartitionOffset;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
+import org.apache.iceberg.relocated.com.google.common.collect.Lists;
+import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.Pair;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 public class TestCommitState {
   @Test
@@ -97,6 +116,98 @@ public class TestCommitState {
 
     assertThat(commitState.validThroughTs(false)).isNull();
     assertThat(commitState.validThroughTs(true)).isNull();
+  }
+
+  @ParameterizedTest
+  @MethodSource("envelopeListProvider")
+  public void testTokenize(Pair<List<Envelope>, List<List<Envelope>>> input) {
+    CommitState commitState = new CommitState(mock(IcebergSinkConfig.class));
+    List<List<Envelope>> actual = commitState.tokenize(input.first());
+
+    assertThat(actual).isEqualTo(input.second());
+  }
+
+  private static Stream<Pair<List<Envelope>, List<List<Envelope>>>> envelopeListProvider() {
+    Envelope posDelete = wrapInEnvelope(ImmutableList.of(FileContent.POSITION_DELETES), 0L);
+    Envelope eqDelete = wrapInEnvelope(ImmutableList.of(FileContent.EQUALITY_DELETES), 0L);
+    Envelope data = wrapInEnvelope(ImmutableList.of(FileContent.DATA), 0L);
+    return Stream.of(
+        Pair.of(Arrays.asList(data, eqDelete), Arrays.asList(List.of(data), List.of(eqDelete))),
+        Pair.of(
+            Arrays.asList(posDelete, eqDelete, posDelete),
+            Arrays.asList(List.of(posDelete), List.of(eqDelete), List.of(posDelete))),
+        Pair.of(
+            Arrays.asList(posDelete, posDelete, posDelete),
+            List.of(Arrays.asList(posDelete, posDelete, posDelete))),
+        Pair.of(
+            Arrays.asList(posDelete, eqDelete, posDelete, eqDelete),
+            Arrays.asList(
+                List.of(posDelete), List.of(eqDelete), List.of(posDelete), List.of(eqDelete))),
+        Pair.of(
+            Arrays.asList(eqDelete, eqDelete, eqDelete, posDelete),
+            Arrays.asList(
+                List.of(eqDelete), List.of(eqDelete), List.of(eqDelete), List.of(posDelete))),
+        Pair.of(
+            Arrays.asList(posDelete, eqDelete, eqDelete, eqDelete),
+            Arrays.asList(
+                List.of(posDelete), List.of(eqDelete), List.of(eqDelete), List.of(eqDelete))));
+  }
+
+  private static Envelope wrapInEnvelope(List<FileContent> fileContents, Long offset) {
+    final UUID payLoadCommitId = UUID.fromString("4142add7-7c92-4bbe-b864-21ce8ac4bf53");
+    final TableReference tableReference =
+        new TableReference("catalog", ImmutableList.of("db"), "tbl");
+    final String groupId = "some-group";
+
+    List<DeleteFile> deleteFiles = Lists.newLinkedList();
+    List<DataFile> dataFiles = Lists.newLinkedList();
+
+    Map<FileContent, List<FileContent>> fileMap =
+        fileContents.stream().collect(Collectors.groupingBy(f -> f));
+
+    fileMap
+        .getOrDefault(FileContent.DATA, ImmutableList.of())
+        .forEach(
+            x ->
+                dataFiles.add(
+                    DataFiles.builder(PartitionSpec.unpartitioned())
+                        .withPath("data.parquet")
+                        .withFormat(FileFormat.PARQUET)
+                        .withFileSizeInBytes(100L)
+                        .withRecordCount(5)
+                        .build()));
+
+    fileMap
+        .getOrDefault(FileContent.EQUALITY_DELETES, ImmutableList.of())
+        .forEach(
+            x ->
+                deleteFiles.add(
+                    FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
+                        .ofEqualityDeletes(1)
+                        .withPath("delete.parquet")
+                        .withFileSizeInBytes(10)
+                        .withRecordCount(1)
+                        .build()));
+
+    fileMap
+        .getOrDefault(FileContent.POSITION_DELETES, ImmutableList.of())
+        .forEach(
+            x ->
+                deleteFiles.add(
+                    FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
+                        .ofPositionDeletes()
+                        .withPath("delete.parquet")
+                        .withFileSizeInBytes(10)
+                        .withRecordCount(1)
+                        .build()));
+
+    return new Envelope(
+        new Event(
+            groupId,
+            new DataWritten(
+                Types.StructType.of(), payLoadCommitId, tableReference, dataFiles, deleteFiles)),
+        0,
+        offset);
   }
 
   private Envelope wrapInEnvelope(Payload payload) {
