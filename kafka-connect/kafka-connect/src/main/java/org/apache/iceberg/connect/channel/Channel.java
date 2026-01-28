@@ -26,7 +26,9 @@ import java.util.stream.Collectors;
 import org.apache.iceberg.connect.IcebergSinkConfig;
 import org.apache.iceberg.connect.data.Offset;
 import org.apache.iceberg.connect.events.AvroUtil;
+import org.apache.iceberg.connect.events.DataWritten;
 import org.apache.iceberg.connect.events.Event;
+import org.apache.iceberg.connect.events.PayloadType;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
@@ -86,6 +88,7 @@ abstract class Channel {
             .map(
                 event -> {
                   LOG.info("Sending event of type: {}", event.type().name());
+                  logCommitResponse(event);
                   byte[] data = AvroUtil.encode(event);
                   // key by producer ID to keep event order
                   return new ProducerRecord<>(controlTopic, producerId, data);
@@ -111,6 +114,22 @@ abstract class Channel {
         }
         throw e;
       }
+    }
+  }
+
+  private void logCommitResponse(Event event) {
+    if (event.type() == PayloadType.DATA_WRITTEN) {
+      DataWritten payload = (DataWritten) event.payload();
+      UUID commitId = payload.commitId();
+      String tableName = payload.tableReference().identifier().name();
+      Integer dataFilesCount = payload.dataFiles().size();
+      Integer deleteFilesCount = payload.deleteFiles().size();
+      LOG.info(
+          "COMMIT_RESPONSE(commitId:{}, tableName:{}, dataFilesCount:{}, deleteFilesCount:{})",
+          commitId,
+          tableName,
+          dataFilesCount,
+          deleteFilesCount);
     }
   }
 

@@ -57,6 +57,7 @@ import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Streams;
 import org.apache.iceberg.relocated.com.google.common.util.concurrent.ThreadFactoryBuilder;
+import org.apache.iceberg.util.Pair;
 import org.apache.iceberg.util.SnapshotUtil;
 import org.apache.iceberg.util.Tasks;
 import org.apache.kafka.clients.admin.MemberDescription;
@@ -156,7 +157,7 @@ class Coordinator extends Channel {
   }
 
   private void doCommit(boolean partialCommit) {
-    Map<TableReference, List<Envelope>> commitMap = commitState.tableCommitMap();
+    Map<TableReference, List<List<Envelope>>> commitMap = commitState.tableCommitMap();
     OffsetDateTime validThroughTs = commitState.validThroughTs(partialCommit);
 
     Tasks.foreach(commitMap.entrySet())
@@ -164,7 +165,7 @@ class Coordinator extends Channel {
         .stopOnFailure()
         .run(
             entry -> {
-              commitToTable(
+              commitToTableBatch(
                   entry.getKey(), entry.getValue(), controlTopicOffsets(), validThroughTs);
             });
 
@@ -191,6 +192,62 @@ class Coordinator extends Channel {
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
+  }
+
+  /**
+   * This method takes the tokenized Envelope list and calls commitToTable for each batch. In each
+   * batch(except the last one) the maxOffset of the last Envelope in the List is resolved with the
+   * offset committed in the previous commit and committed to the snapshot summary. The last batch
+   * takes the offsetJson from the control topic and commits it.
+   *
+   * @param tableReference Iceberg TableReference
+   * @param tokenizedEnvelopeList Tokenized Envelop List of Events
+   * @param controlTopicOffsets offsets from control topic
+   * @param vtts valid-through timestamp
+   */
+  private void commitToTableBatch(
+      TableReference tableReference,
+      List<List<Envelope>> tokenizedEnvelopeList,
+      Map<Integer, Long> controlTopicOffsets,
+      OffsetDateTime vtts) {
+    Pair<Table, String> tableBranch = getTableAndBranch(tableReference.identifier());
+    if (tableBranch != null) {
+      Map<Integer, Long> lastCommittedOffsetsForTable =
+          Maps.newHashMap(lastCommittedOffsetsForTable(tableBranch.first(), tableBranch.second()));
+      for (int i = 0; i < tokenizedEnvelopeList.size() - 1; i++) {
+        List<Envelope> envelopeList = tokenizedEnvelopeList.get(i);
+        commitToTable(
+            tableReference,
+            envelopeList,
+            getUpdatedOffsetsJson(envelopeList, lastCommittedOffsetsForTable),
+            null);
+      }
+      // last chunk commits offsetsJson from control topic
+      commitToTable(
+          tableReference,
+          tokenizedEnvelopeList.get(tokenizedEnvelopeList.size() - 1),
+          controlTopicOffsets,
+          vtts);
+    }
+  }
+
+  private Pair<Table, String> getTableAndBranch(TableIdentifier tableIdentifier) {
+    Table table;
+    try {
+      table = catalog.loadTable(tableIdentifier);
+      String branch = config.tableConfig(tableIdentifier.toString()).commitBranch();
+      return Pair.of(table, branch);
+    } catch (NoSuchTableException e) {
+      LOG.warn("Table not found, skipping commit: {}", tableIdentifier, e);
+      return null;
+    }
+  }
+
+  private Map<Integer, Long> getUpdatedOffsetsJson(
+      List<Envelope> envelopeList, Map<Integer, Long> oldOffset) {
+    Envelope last = envelopeList.get(envelopeList.size() - 1);
+    oldOffset.put(last.partition(), last.offset());
+    return oldOffset;
   }
 
   @SuppressWarnings("checkstyle:CyclomaticComplexity")
@@ -223,6 +280,12 @@ class Coordinator extends Channel {
     // records for other partitions.  Merge the updated topic partitions with the last committed
     // offsets.
     Map<Integer, Long> committedOffsets = lastCommittedOffsetsForTable(table, branch);
+
+    LOG.info(
+        "Inside commitToTable: table: {}, lastCommittedOffsets: {}",
+        tableIdentifier,
+        committedOffsets);
+
     Map<Integer, Long> mergedOffsets =
         Stream.of(committedOffsets, controlTopicOffsets)
             .flatMap(map -> map.entrySet().stream())
@@ -234,10 +297,17 @@ class Coordinator extends Channel {
             .filter(
                 envelope -> {
                   Long minOffset = committedOffsets.get(envelope.partition());
+                  LOG.info(
+                      "table: {}, envelope.offset(): {}, minOffset: {}",
+                      tableIdentifier,
+                      envelope.offset(),
+                      minOffset);
                   return minOffset == null || envelope.offset() >= minOffset;
                 })
             .map(envelope -> (DataWritten) envelope.event().payload())
             .collect(Collectors.toList());
+
+    LOG.info("table: {}, filtered payloads size: {}", tableIdentifier, payloads.size());
 
     List<DataFile> dataFiles =
         payloads.stream()
@@ -255,6 +325,11 @@ class Coordinator extends Channel {
             .filter(distinctByKey(ContentFile::location))
             .collect(Collectors.toList());
 
+    LOG.info(
+        "table: {}, DataFiles: {} DeleteFiles: {}",
+        tableIdentifier,
+        dataFiles.size(),
+        deleteFiles.size());
     if (terminated) {
       throw new ConnectException("Coordinator is terminated, commit aborted");
     }
